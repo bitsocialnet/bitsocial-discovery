@@ -14,6 +14,17 @@ CREATE TABLE IF NOT EXISTS candidates (
 CREATE INDEX IF NOT EXISTS idx_candidates_due ON candidates(next_check_at);
 CREATE INDEX IF NOT EXISTS idx_candidates_key ON candidates(public_key);
 
+-- A legacy name may be the only candidate for a known community. Resume
+-- checking it by key without resetting a key's existing retry schedule.
+INSERT OR IGNORE INTO candidates (address, public_key, first_seen_at, next_check_at, last_resolved_at)
+  SELECT public_key, public_key, MIN(first_seen_at), 0, MAX(last_resolved_at)
+  FROM candidates WHERE address LIKE '%.eth' AND public_key IS NOT NULL
+  GROUP BY public_key;
+
+-- Retain legacy aliases for operator verdicts, but never queue or list them as candidates.
+CREATE TEMP VIEW IF NOT EXISTS active_candidates AS
+  SELECT * FROM candidates WHERE address NOT LIKE '%.eth';
+
 -- Communities that resolved at least once, keyed by their IPNS public key.
 -- Metadata only: discovery never stores posts.
 CREATE TABLE IF NOT EXISTS communities (
@@ -31,7 +42,27 @@ CREATE TABLE IF NOT EXISTS communities (
   last_resolved_at  INTEGER NOT NULL
 );
 
--- How each address was found. `via` is the source URL, the ENS node, or the
+-- The old scanner sometimes saved a name only on the community. Preserve its
+-- verdict across metadata refreshes, even if the candidate for that name now
+-- points to another key. These aliases are never queued or returned.
+CREATE TABLE IF NOT EXISTS legacy_aliases (
+  public_key TEXT NOT NULL,
+  address TEXT NOT NULL,
+  PRIMARY KEY (public_key, address)
+);
+INSERT OR IGNORE INTO legacy_aliases (public_key, address)
+  SELECT public_key, name FROM communities WHERE name LIKE '%.eth'
+  UNION SELECT public_key, address FROM communities WHERE address LIKE '%.eth';
+
+-- Empty records may be inactive only until the parent name is renewed.
+CREATE TABLE IF NOT EXISTS bso_retries (
+  node TEXT PRIMARY KEY,
+  next_check_at INTEGER NOT NULL,
+  retry_until INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bso_retries_due ON bso_retries(next_check_at);
+
+-- How each address was found. `via` is the source URL, the .bso namehash, or the
 -- community whose content pointed at it, so rows stay bounded by communities,
 -- not comments.
 CREATE TABLE IF NOT EXISTS sources (
@@ -52,7 +83,7 @@ CREATE TABLE IF NOT EXISTS followed_comments (
   fetched_at        INTEGER NOT NULL
 );
 
--- Cursors: the ENS block reached, the newest comment read from each indexer.
+-- Cursors: the .bso registry block reached, the newest comment read from each indexer.
 CREATE TABLE IF NOT EXISTS state (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL

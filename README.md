@@ -19,7 +19,7 @@ and follows the pointers communities leave to each other.
 | Seeds | `SEEDS`, `SEEDS_SOURCES` | Addresses, or JSON lists such as [`bitsocialnet/lists`](https://github.com/bitsocialnet/lists) files |
 | Submissions | `SUBMISSIONS_SOURCE`, `SUBMISSIONS_PER_HOUR` | A JSON list of addresses people sent the operator, and addresses posted to `POST /api/submissions` |
 | Indexers | `INDEXER_URLS` | A [bitsocial-indexer](https://github.com/bitsocialnet/bitsocial-indexer) API: its communities, and the signed comments it archived |
-| ENS | `ETH_RPC_URL` | Every ENS name whose resolver ever set a `bitsocial` text record (how `.bso` names resolve) |
+| `.bso` registry | `ETH_RPC_URL` | Public keys from the current `bitsocial` records of names in the [BSIP-13 registry](https://bsips.bitsocial.net/bsip-13) |
 | Mentions | always on | Addresses written in community descriptions, rules, post titles, bodies and links |
 | Crossposts | always on | The community of every crossposted original |
 | Author chains | `AUTHOR_CHAIN_DEPTH` | `author.previousCommentCid`: an author's previous comment, often in another community |
@@ -37,12 +37,12 @@ features) and how each address was found. It never stores posts.
 Limits worth knowing:
 
 - Pseudonymous communities (every 5chan board) strip author data, so author
-  chains never pass through them. 5chan boards are found through ENS,
-  mentions, crossposts and submissions.
+  chains never pass through them. Discovery can still find boards through the
+  `.bso` registry, mentions, crossposts and submissions.
 - Author chains only work when clients put `author.previousCommentCid` on
   new comments.
-- The ENS scan sees only resolvers that emit `TextChanged` logs; offchain
-  (CCIP-read) resolvers do not.
+- Registry records can point to profiles as well as communities. The public
+  community list omits profiles by default.
 - An author's address mentioned in a post looks like a community address. It
   is checked like any candidate and backs off once it fails to resolve.
 
@@ -54,8 +54,9 @@ fetches and serves it to other peers, so **pointing discovery at a node that
 also hosts or seeds communities makes that node redistribute whatever
 discovery fetched**, illegal content included.
 
-Run a separate `bitsocial-cli` daemon for discovery and turn kubo into a
-client-only node before its first fetch. Start it once to create its repo,
+Run a separate `bitsocial-cli` daemon with BSIP-13 name resolution for
+discovery. Turn kubo into a client-only node before its first fetch.
+Start it once to create its repo,
 stop it, then set in `<data path>/.bitsocial-cli.ipfs/config` (kubo ≥ 0.36):
 
 ```json
@@ -101,9 +102,9 @@ lists every one with its default.
 | `SUBMISSIONS_SOURCE` | _(empty)_ | Same format; recorded as `submission` |
 | `SUBMISSIONS_PER_HOUR` | `0` | New addresses `POST /api/submissions` accepts per hour, across all callers; `0` = no endpoint (below) |
 | `INDEXER_URLS` | _(empty)_ | Comma-separated bitsocial-indexer API base URLs |
-| `ETH_RPC_URL` | _(empty)_ | Ethereum JSON-RPC for the ENS scan; empty = no scan |
-| `ENS_FROM_BLOCK` | `23085558` | First block scanned when no cursor is saved |
-| `ENS_MAX_BLOCK_RANGE` | `50000` | Largest `eth_getLogs` span; halves on its own when refused |
+| `ETH_RPC_URL` | _(empty)_ | Ethereum mainnet JSON-RPC for the `.bso` registry scan. Leave empty to disable it. |
+| `BSO_FROM_BLOCK` | `26527619` | First block to scan on a fresh database. Defaults to the registry deployment block. |
+| `BSO_MAX_BLOCK_RANGE` | `50000` | Largest `eth_getLogs` span; halves on its own when refused |
 | `SOURCES_REFRESH_MS` | `3600000` | How often every source is read again |
 | `CHECK_CONCURRENCY` | `2` | Communities fetched at once |
 | `CHECK_TIMEOUT_MS` | `120000` | Cap on one check, author-chain hops included |
@@ -118,17 +119,20 @@ lists every one with its default.
 | `ALLOWED_ORIGINS` | `*` | CORS allow-list, same syntax as bitsocial-indexer |
 | `DB_PATH` | `./data/discovery.db` | SQLite file |
 
-### ENS
+### `.bso` registry
 
-The scan asks for `TextChanged` logs whose key topic is `bitsocial`, from any
-contract, then reads each name's current record from its current resolver.
-It needs only an Ethereum RPC, but the RPC has to accept topic-only
-`eth_getLogs` over thousands of blocks. As of 2026-10-27: `rpc.mevblocker.io`
-accepted 50,000-block spans; `eth.drpc.org`'s public tier was rate-limited;
-`ethereum-rpc.publicnode.com` requires an `address` filter; `1rpc.io` caps
-spans at 50 blocks. A paid or self-hosted endpoint is the reliable choice.
-The first scan reads from `ENS_FROM_BLOCK` to head; later scans resume from
-the saved cursor.
+Discovery uses `eth_getLogs` to find `TextChanged` events for the `bitsocial`
+key on the [registry contract](https://etherscan.io/address/0x85085e9074542F7608D6B54F1151448f0f54b011).
+For each namehash in a block range it calls `text(node, "bitsocial")` on
+that contract to read the current record. A valid IPNS public key becomes a
+candidate with source `bso` and the namehash as `via`. Empty records and
+inactive names are skipped.
+
+The first scan starts at `BSO_FROM_BLOCK` and stops 12 blocks behind the
+chain tip. Each completed range advances a separate `bso:cursor`, so
+upgrading an existing database still picks up names seeded at launch.
+Earlier scan settings and cursors do not carry over. Keep `ETH_RPC_URL`
+and set `BSO_MAX_BLOCK_RANGE` if your provider limits log queries.
 
 ## Operator review file
 
@@ -163,7 +167,7 @@ CORS-enabled. Read-only, except `POST /api/submissions` when it is turned on.
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/health` | Counts, last source refresh, ENS cursor |
+| `GET /api/health` | Counts, last source refresh and the last registry block scanned (`bsoCursor`) |
 | `POST /api/submissions` | Propose a community address (below). Only exists when `SUBMISSIONS_PER_HOUR` is above 0 |
 | `GET /api/communities` | Resolved communities. `sort=new\|updated\|created\|title` (`new` = first resolved by this instance), `review=approved,listed,unreviewed`, `pseudonymous=true\|false`, `nsfw=true\|false`, `uiType` (default leaves out `author` profiles; `any` = all), `limit` + `page` (no `limit` = everything) |
 | `GET /api/communities/:address` | One community, by name, key or alias |
@@ -185,7 +189,7 @@ curl -s -X POST http://127.0.0.1:4100/api/submissions \
   -d '{"address":"12D3KooW…"}'
 ```
 
-The body is `{ "address": … }`: a `.bso`/`.eth` name or an IPNS public key.
+The body is `{ "address": … }`: a `.bso` name or an IPNS public key.
 The answer is `202 { "address": … }` for new and already-known addresses
 alike, `400` for anything that is not an address, and `429` with `Retry-After`
 once the last hour took `SUBMISSIONS_PER_HOUR` new addresses. Resubmitting an

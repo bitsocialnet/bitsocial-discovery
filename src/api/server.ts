@@ -87,7 +87,7 @@ export async function buildServer(): Promise<FastifyInstance> {
     status: 'ok',
     ...counts(),
     lastSourcesRefreshAt: lastSourcesRefreshAt(),
-    ensCursor: getState('ens:cursor') ?? null,
+    bsoCursor: getState('bso:cursor') ?? null,
   }));
 
   /**
@@ -140,7 +140,7 @@ export async function buildServer(): Promise<FastifyInstance> {
     app.post('/api/submissions', { bodyLimit: 1024, schema: { body: submissionBodySchema } }, async (req, reply) => {
       const raw = (req.body as { address: string }).address;
       if (!isAddress(raw)) {
-        return reply.code(400).send({ error: 'expected a .bso or .eth name, or an IPNS public key' });
+        return reply.code(400).send({ error: 'expected a .bso name or an IPNS public key' });
       }
       const address = normalizeAddress(raw);
       const result = recordSubmission(address, nowSec(), config.submissionsPerHour);

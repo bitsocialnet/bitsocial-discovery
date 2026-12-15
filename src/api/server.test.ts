@@ -173,6 +173,10 @@ test('a submitted address becomes a candidate credited to the API', async () => 
   assert.ok(getCandidate('new.bso'));
   assert.deepEqual(sourcesByAddress().get('new.bso')?.map((s) => `${s.type}:${s.via}`), ['submission:api']);
 
+  const unicode = await submit({ address: 'CAFÉ.bso' });
+  assert.equal(unicode.status, 202);
+  assert.equal(unicode.body.address, 'café.bso');
+
   const oldName = await submit({ address: 'new.eth' });
   assert.equal(oldName.status, 400);
   assert.equal(oldName.body.error, 'expected a .bso name or an IPNS public key');

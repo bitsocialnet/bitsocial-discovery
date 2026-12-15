@@ -28,6 +28,14 @@ test('addressesInText skips emails, longer hostnames and partial tokens', () => 
   assert.deepEqual(addressesInText(`x${KEY}`), []);
 });
 
+test('Unicode names have the same label and token boundaries in addresses and text', () => {
+  for (const name of ['café.bso', '新闻.bso', 'हिन्दी.bso', '🐈.bso']) {
+    assert.ok(isAddress(name), name);
+    assert.deepEqual(addressesInText(`See ${name}.`), [name]);
+  }
+  assert.deepEqual(addressesInText('a@café.bso foo.bso例 bar.bso.例 niño.eth'), []);
+});
+
 test('addressesInText ignores non-strings', () => {
   assert.deepEqual(addressesInText(undefined), []);
   assert.deepEqual(addressesInText(42), []);

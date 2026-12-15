@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, test } from 'node:test';
 import { config } from './config.js';
 import {
@@ -241,6 +242,29 @@ test('an explicit seed and a resolved name keep Unicode .bso labels', async () =
   await tick();
   assert.deepEqual(calls.communities, ['café.bso']);
   assert.deepEqual(getDb().prepare('SELECT address, name FROM communities').get(), { address: 'café.bso', name: 'café.bso' });
+});
+
+test('upgrading requeues resolved legacy candidates by key once and keeps operator blocks', async () => {
+  for (const [address, key] of [['old.eth', KEY_A], ['other.ETH', KEY_A], ['blocked.eth', KEY_B], ['known.eth', KEY_C]] as const) {
+    addCandidate(address, 'seed', 'SEEDS', 1);
+    markResolved(address, key, 2, 99);
+  }
+  addCandidate('unresolved.eth', 'seed', 'SEEDS', 1);
+  addCandidate(KEY_C, 'seed', 'SEEDS', 3);
+  deferCandidate(KEY_C, nowSec() + 3600);
+  const existing = getCandidate(KEY_C);
+  const schema = readFileSync(new URL('./db/schema.sql', import.meta.url), 'utf8');
+  getDb().exec(schema);
+  setOverrides(parseOverrides([{ address: 'blocked.eth', status: 'blocked' }]));
+  const calls = fakePkc({ [KEY_A]: { publicKey: KEY_A }, [KEY_B]: seedCommunity });
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
+  assert.equal(getCandidate(KEY_A)?.public_key, KEY_A);
+  assert.equal(getCandidate('blocked.eth')?.public_key, KEY_B);
+  assert.deepEqual(getCandidate(KEY_C), existing);
+  getDb().exec(schema);
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
 });
 
 test('a blocked historical alias still protects its key during a registry scan', async () => {

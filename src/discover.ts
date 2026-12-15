@@ -12,7 +12,7 @@
  * Empty by default: with no seeds, lists, indexers or Ethereum RPC configured there
  * is nothing to start from and the loop stays idle.
  */
-import { hasBsoSuffix, isPublicKey, normalizeAddress } from './address.js';
+import { isAddress, isBsoName, isPublicKey, normalizeAddress } from './address.js';
 import { config, hasConfiguredSources } from './config.js';
 import {
   addCandidate,
@@ -72,7 +72,7 @@ export function setDepsForTest(next: Partial<Deps> | null): void {
 function addAll(addresses: Iterable<string>, type: SourceType, via: string, now: number): number {
   let added = 0;
   for (const address of addresses) {
-    if (!hasBsoSuffix(address) && !isPublicKey(address)) continue;
+    if (!isAddress(address)) continue;
     if (addCandidate(normalizeAddress(address), type, via, now)) added++;
   }
   return added;
@@ -191,7 +191,7 @@ export async function checkCandidate(row: CandidateRow): Promise<void> {
   }
   // A record can claim any name; only one that resolves back to this key is its address.
   const claimed = str(community?.name);
-  const name = community?.nameResolved !== false && claimed && hasBsoSuffix(claimed) ? normalizeAddress(claimed) : null;
+  const name = community?.nameResolved !== false && claimed && isBsoName(claimed) ? normalizeAddress(claimed) : null;
   const isNew = !hasCommunity(publicKey);
   if (publicKey !== knownKey) known.push(...aliasesForKey(publicKey));
   upsertCommunity({

@@ -14,6 +14,13 @@ CREATE TABLE IF NOT EXISTS candidates (
 CREATE INDEX IF NOT EXISTS idx_candidates_due ON candidates(next_check_at);
 CREATE INDEX IF NOT EXISTS idx_candidates_key ON candidates(public_key);
 
+-- A legacy name may be the only candidate for a known community. Resume
+-- checking it by key without resetting a key's existing retry schedule.
+INSERT OR IGNORE INTO candidates (address, public_key, first_seen_at, next_check_at, last_resolved_at)
+  SELECT public_key, public_key, MIN(first_seen_at), 0, MAX(last_resolved_at)
+  FROM candidates WHERE address LIKE '%.eth' AND public_key IS NOT NULL
+  GROUP BY public_key;
+
 -- Retain legacy aliases for operator verdicts, but never queue or list them as candidates.
 CREATE TEMP VIEW IF NOT EXISTS active_candidates AS
   SELECT * FROM candidates WHERE address NOT LIKE '%.eth';

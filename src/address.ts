@@ -13,7 +13,8 @@ const ED25519_PEER_ID = `12D3KooW[${BASE58}]{44}`;
 const BASE36_IPNS_KEY = 'k51qzi5uqu5[a-z0-9]{48,52}';
 
 const NAME = new RegExp(`^${DOMAIN_BODY}$`, 'u');
-const KEY = new RegExp(`^(?:${ED25519_PEER_ID}|${BASE36_IPNS_KEY})$`);
+const PEER_ID = new RegExp(`^${ED25519_PEER_ID}$`);
+const BASE36_KEY = new RegExp(`^${BASE36_IPNS_KEY}$`, 'i');
 
 /**
  * Domain mentions. The lookbehind keeps `foo@bar.bso` from matching mid-token;
@@ -22,21 +23,23 @@ const KEY = new RegExp(`^(?:${ED25519_PEER_ID}|${BASE36_IPNS_KEY})$`);
  */
 const DOMAIN_IN_TEXT = new RegExp(String.raw`(?<![${PART}_@.-])(${DOMAIN_BODY})(?![${PART}_-]|\.[${PART}_-])`, 'gu');
 const PEER_ID_IN_TEXT = new RegExp(`(?<![${BASE58}])(${ED25519_PEER_ID})(?![${BASE58}])`, 'g');
-const BASE36_IN_TEXT = new RegExp(`(?<![a-z0-9])(${BASE36_IPNS_KEY})(?![a-z0-9])`, 'g');
+const BASE36_IN_TEXT = new RegExp(`(?<![a-z0-9])(${BASE36_IPNS_KEY})(?![a-z0-9])`, 'gi');
 
 /** Use the same name grammar for seeds, PKC records, submissions and mentions. */
 export function isBsoName(value: string): boolean {
-  return NAME.test(value.trim());
+  // Case conversion can expand a label past the length limit.
+  return NAME.test(value.trim().toLowerCase());
 }
 
 export function isPublicKey(value: string): boolean {
-  return KEY.test(value.trim());
+  const key = value.trim();
+  return PEER_ID.test(key) || BASE36_KEY.test(key);
 }
 
-/** Only .bso names are case-insensitive. Keep the key as supplied. */
+/** Base36 and names are case-insensitive. Preserve base58 peer IDs exactly. */
 export function normalizeAddress(value: string): string {
   const trimmed = value.trim();
-  return isBsoName(trimmed) ? trimmed.toLowerCase() : trimmed;
+  return isBsoName(trimmed) || BASE36_KEY.test(trimmed) ? trimmed.toLowerCase() : trimmed;
 }
 
 /** True for a well-formed domain or IPNS key. Says nothing about whether it resolves. */
@@ -49,7 +52,10 @@ export function addressesInText(text: unknown): string[] {
   if (typeof text !== 'string' || !text) return [];
   const found = new Set<string>();
   for (const re of [DOMAIN_IN_TEXT, PEER_ID_IN_TEXT, BASE36_IN_TEXT]) {
-    for (const match of text.matchAll(re)) found.add(normalizeAddress(match[1]!));
+    for (const match of text.matchAll(re)) {
+      const address = match[1]!;
+      if (isAddress(address)) found.add(normalizeAddress(address));
+    }
   }
   return [...found];
 }

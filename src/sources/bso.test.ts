@@ -119,3 +119,18 @@ test('scanBso keeps the cursor before a range whose records could not be read', 
   );
   assert.equal(cursor, 199n, 'the failing range is scanned again next time');
 });
+
+test('an unavailable retry stays due without blocking other renewed records', async () => {
+  const chain = fakeChain({ head: 112n, logs: [], texts: { [node(1)]: new Error('rpc down'), [node(2)]: KEY } });
+  const due = new Set([node(1), node(2)]);
+  const keys: string[] = [];
+  const count = await scanBso({
+    chain, fromBlock: 0n, maxRange: 100n, cursor: 100n, saveCursor: () => assert.fail('no new blocks'),
+    retryNodes: () => [...due],
+    onRead: (hash) => due.delete(hash),
+    onRecord: ({ publicKey }) => keys.push(publicKey),
+  });
+  assert.equal(count, 1);
+  assert.deepEqual(keys, [KEY]);
+  assert.deepEqual([...due], [node(1)]);
+});

@@ -5,7 +5,8 @@
  */
 import { createPublicClient, http, keccak256, parseAbi, toEventSelector, toHex, type Hex } from 'viem';
 import { mainnet } from 'viem/chains';
-import { isPublicKey } from '../address.js';
+import { isPublicKey, normalizeAddress } from '../address.js';
+import { errorMessage } from '../util.js';
 
 const BSO_REGISTRY = '0x85085e9074542F7608D6B54F1151448f0f54b011';
 const TEXT_KEY = 'bitsocial';
@@ -45,7 +46,7 @@ export function viemBsoChain(url: string): BsoChain {
 /** The IPNS public key a `bitsocial` record points at, or null when it is not one. */
 export function parseBitsocialRecord(value: string): string | null {
   const first = value.split(';')[0]?.trim() ?? '';
-  return isPublicKey(first) ? first : null;
+  return isPublicKey(first) ? normalizeAddress(first) : null;
 }
 
 export interface BsoScanOptions {
@@ -57,6 +58,8 @@ export interface BsoScanOptions {
   cursor: bigint | undefined;
   saveCursor(block: bigint): void;
   onRecord(record: { node: Hex; publicKey: string }): void;
+  onRead?(node: Hex, empty: boolean): void;
+  retryNodes?(): Hex[];
   log?: (message: string) => void;
   /** Milliseconds between log requests. */
   pauseMs?: number;
@@ -77,6 +80,16 @@ export async function scanBso(opts: BsoScanOptions): Promise<number> {
   const pauseMs = opts.pauseMs ?? DEFAULT_PAUSE_MS;
   let first = true;
 
+  const readRecord = async (node: Hex) => {
+    const value = await opts.chain.bitsocialText(node);
+    const publicKey = parseBitsocialRecord(value);
+    if (publicKey) {
+      opts.onRecord({ node, publicKey });
+      reported++;
+    }
+    opts.onRead?.(node, value === '');
+  };
+
   while (from <= head) {
     if (!first && pauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pauseMs));
     first = false;
@@ -90,16 +103,20 @@ export async function scanBso(opts: BsoScanOptions): Promise<number> {
       continue;
     }
 
-    for (const node of new Set(nodes)) {
-      const publicKey = parseBitsocialRecord(await opts.chain.bitsocialText(node));
-      if (!publicKey) continue;
-      opts.onRecord({ node, publicKey });
-      reported++;
-    }
+    for (const node of new Set(nodes)) await readRecord(node);
 
     opts.saveCursor(to);
     from = to + 1n;
     if (range < opts.maxRange) range = range * 2n < opts.maxRange ? range * 2n : opts.maxRange;
+  }
+  // Renewal emits no TextChanged for the name or its subdomains.
+  for (const node of opts.retryNodes?.() ?? []) {
+    try {
+      await readRecord(node);
+    } catch (err) {
+      // The failed node stays due. Do not let it starve other retries.
+      opts.log?.(`[bso] failed to recheck ${node}: ${errorMessage(err)}`);
+    }
   }
   if (reported) opts.log?.(`[bso] ${reported} bitsocial records up to block ${head}`);
   return reported;

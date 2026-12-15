@@ -40,3 +40,19 @@ test('addressesInText ignores non-strings', () => {
   assert.deepEqual(addressesInText(undefined), []);
   assert.deepEqual(addressesInText(42), []);
 });
+
+test('base36 keys are case insensitive while base58 peer IDs retain case', () => {
+  const upper = BASE36.toUpperCase();
+  assert.ok(isAddress(upper));
+  assert.equal(normalizeAddress(upper), BASE36);
+  assert.deepEqual(addressesInText(`${upper} ${BASE36} ${KEY}`), [KEY, BASE36]);
+  assert.ok(!isAddress(KEY.toLowerCase()));
+});
+
+test('name labels must still fit after lowercasing', () => {
+  const valid = 'İ'.repeat(31) + '.bso';
+  const tooLong = 'İ'.repeat(32) + '.bso';
+  assert.ok(isAddress(valid) && isAddress(normalizeAddress(valid)));
+  assert.ok(!isAddress(tooLong));
+  assert.deepEqual(addressesInText(`${valid} ${tooLong}`), [valid.toLowerCase()]);
+});

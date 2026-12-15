@@ -202,6 +202,28 @@ export function saveFollowedComment(cid: string, communityAddress: string | null
     .run(cid, communityAddress, previousCid, now);
 }
 
+const DAY_SECONDS = 86_400;
+
+/** An expired parent can restore its entire subtree during the 90-day renewal grace period. */
+export function trackBsoRecord(node: string, empty: boolean, now: number): void {
+  const database = getDb();
+  if (!empty) {
+    database.prepare('DELETE FROM bso_retries WHERE node = ?').run(node);
+    return;
+  }
+  database
+    .prepare(`INSERT INTO bso_retries (node, next_check_at, retry_until) VALUES (?, ?, ?)
+      ON CONFLICT(node) DO UPDATE SET next_check_at = excluded.next_check_at`)
+    .run(node, now + DAY_SECONDS, now + 90 * DAY_SECONDS);
+  // Even after a long outage, make one final read before dropping an expired retry.
+  database.prepare('DELETE FROM bso_retries WHERE node = ? AND retry_until <= ?').run(node, now);
+}
+
+export function dueBsoRetries(now: number): `0x${string}`[] {
+  return getDb().prepare('SELECT node FROM bso_retries WHERE next_check_at <= ? ORDER BY next_check_at LIMIT 100')
+    .pluck().all(now) as `0x${string}`[];
+}
+
 export function getState(key: string): string | undefined {
   return (getDb().prepare('SELECT value FROM state WHERE key = ?').get(key) as { value: string } | undefined)?.value;
 }
@@ -225,16 +247,18 @@ export function allCandidates(): CandidateRow[] {
 export function aliasesForKey(publicKey: string): string[] {
   return getDb()
     .prepare(`SELECT address FROM candidates WHERE public_key = ?
+      UNION SELECT address FROM legacy_aliases WHERE public_key = ?
       UNION SELECT name FROM communities WHERE public_key = ? AND name IS NOT NULL`)
     .pluck()
-    .all(publicKey, publicKey) as string[];
+    .all(publicKey, publicKey, publicKey) as string[];
 }
 
-/** Every candidate address that resolved to each public key. */
+/** Candidate and historical addresses for review decisions on each public key. */
 export function aliasesByKey(): Map<string, string[]> {
   const out = new Map<string, string[]>();
   const rows = getDb()
-    .prepare('SELECT address, public_key FROM candidates WHERE public_key IS NOT NULL ORDER BY address')
+    .prepare(`SELECT address, public_key FROM candidates WHERE public_key IS NOT NULL
+      UNION SELECT address, public_key FROM legacy_aliases ORDER BY address`)
     .all() as { address: string; public_key: string }[];
   for (const { address, public_key } of rows) out.set(public_key, [...(out.get(public_key) ?? []), address]);
   return out;

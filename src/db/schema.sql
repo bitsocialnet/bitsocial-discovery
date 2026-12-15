@@ -42,6 +42,26 @@ CREATE TABLE IF NOT EXISTS communities (
   last_resolved_at  INTEGER NOT NULL
 );
 
+-- The old scanner sometimes saved a name only on the community. Preserve its
+-- verdict across metadata refreshes, even if the candidate for that name now
+-- points to another key. These aliases are never queued or returned.
+CREATE TABLE IF NOT EXISTS legacy_aliases (
+  public_key TEXT NOT NULL,
+  address TEXT NOT NULL,
+  PRIMARY KEY (public_key, address)
+);
+INSERT OR IGNORE INTO legacy_aliases (public_key, address)
+  SELECT public_key, name FROM communities WHERE name LIKE '%.eth'
+  UNION SELECT public_key, address FROM communities WHERE address LIKE '%.eth';
+
+-- Empty records may be inactive only until the parent name is renewed.
+CREATE TABLE IF NOT EXISTS bso_retries (
+  node TEXT PRIMARY KEY,
+  next_check_at INTEGER NOT NULL,
+  retry_until INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bso_retries_due ON bso_retries(next_check_at);
+
 -- How each address was found. `via` is the source URL, the .bso namehash, or the
 -- community whose content pointed at it, so rows stay bounded by communities,
 -- not comments.

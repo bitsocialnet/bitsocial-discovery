@@ -19,6 +19,7 @@ import {
   aliasesForKey,
   deferCandidate,
   dropUnresolvedSubmission,
+  dueBsoRetries,
   dueCandidates,
   getFollowedComment,
   getState,
@@ -27,6 +28,7 @@ import {
   markResolved,
   saveFollowedComment,
   setState,
+  trackBsoRecord,
   upsertCommunity,
   type CandidateRow,
   type SourceType,
@@ -184,7 +186,7 @@ export async function checkCandidate(row: CandidateRow): Promise<void> {
   }
 
   // pkc-js derives publicKey from the record's signature; a key-shaped address is the only fallback.
-  const publicKey = str(community?.publicKey) ?? address;
+  const publicKey = normalizeAddress(str(community?.publicKey) ?? address);
   if (!isPublicKey(publicKey)) {
     markFailed(address, 'community has no public key', now, now + backoffSeconds((row.failures ?? 0) + 1));
     return;
@@ -259,6 +261,8 @@ async function readBso(): Promise<void> {
       cursor: saved === undefined ? undefined : BigInt(saved),
       saveCursor: (block) => setState('bso:cursor', block.toString()),
       onRecord: ({ node, publicKey }) => addCandidate(publicKey, 'bso', node, nowSec()),
+      onRead: (node, empty) => trackBsoRecord(node, empty, nowSec()),
+      retryNodes: () => dueBsoRetries(nowSec()),
       log: (message) => console.log(message),
     });
   } catch (err) {

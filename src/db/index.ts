@@ -9,7 +9,7 @@ export type SourceType =
   | 'seed'
   | 'submission'
   | 'indexer'
-  | 'ens'
+  | 'bso'
   | 'author-chain'
   | 'crosspost'
   | 'mention';
@@ -141,7 +141,7 @@ export function getCandidate(address: string): CandidateRow | undefined {
 
 export function dueCandidates(now: number, limit: number): CandidateRow[] {
   return getDb()
-    .prepare('SELECT * FROM candidates WHERE next_check_at <= ? ORDER BY next_check_at, address LIMIT ?')
+    .prepare('SELECT * FROM active_candidates WHERE next_check_at <= ? ORDER BY next_check_at, address LIMIT ?')
     .all(now, limit) as CandidateRow[];
 }
 
@@ -215,7 +215,19 @@ export function allCommunities(): CommunityRow[] {
 }
 
 export function allCandidates(): CandidateRow[] {
-  return getDb().prepare('SELECT * FROM candidates ORDER BY first_seen_at DESC, address').all() as CandidateRow[];
+  return getDb().prepare('SELECT * FROM active_candidates ORDER BY first_seen_at DESC, address').all() as CandidateRow[];
+}
+
+/**
+ * Include old names when checking operator blocks. A newly discovered key
+ * can already be known under a name that is no longer a valid candidate.
+ */
+export function aliasesForKey(publicKey: string): string[] {
+  return getDb()
+    .prepare(`SELECT address FROM candidates WHERE public_key = ?
+      UNION SELECT name FROM communities WHERE public_key = ? AND name IS NOT NULL`)
+    .pluck()
+    .all(publicKey, publicKey) as string[];
 }
 
 /** Every candidate address that resolved to each public key. */
@@ -239,8 +251,8 @@ export function counts(): { candidates: number; communities: number; due: number
   const database = getDb();
   const n = (sql: string, ...params: unknown[]) => (database.prepare(sql).get(...params) as { n: number }).n;
   return {
-    candidates: n('SELECT COUNT(*) AS n FROM candidates'),
+    candidates: n('SELECT COUNT(*) AS n FROM active_candidates'),
     communities: n('SELECT COUNT(*) AS n FROM communities'),
-    due: n('SELECT COUNT(*) AS n FROM candidates WHERE next_check_at <= ?', Math.floor(Date.now() / 1000)),
+    due: n('SELECT COUNT(*) AS n FROM active_candidates WHERE next_check_at <= ?', Math.floor(Date.now() / 1000)),
   };
 }

@@ -3,6 +3,7 @@
  * was found under, how it was found, and the operator's verdict, combined.
  * Visibility rules live here so every endpoint applies the same ones.
  */
+import { hasBsoSuffix, isPublicKey } from '../address.js';
 import { config } from '../config.js';
 import {
   aliasesByKey,
@@ -55,10 +56,10 @@ function view(row: CommunityRow, aliases: string[], sources: Map<string, SourceR
     .map((s) => ({ type: s.type, via: s.via, firstSeenAt: s.first_seen_at }));
   const safeForWork = row.safe_for_work === null ? null : row.safe_for_work === 1;
   return {
-    address: row.address,
+    address: hasBsoSuffix(row.address) ? row.address : row.public_key,
     publicKey: row.public_key,
-    name: row.name,
-    aliases,
+    name: row.name && hasBsoSuffix(row.name) ? row.name : null,
+    aliases: aliases.filter((address) => hasBsoSuffix(address) || isPublicKey(address)),
     title: row.title,
     description: row.description,
     createdAt: row.created_at,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import { config } from '../config.js';
-import { addCandidate, getCandidate, getDb, markResolved, resetDbForTest, sourcesByAddress, upsertCommunity } from '../db/index.js';
+import { addCandidate, getCandidate, getDb, markResolved, resetDbForTest, setState, sourcesByAddress, upsertCommunity } from '../db/index.js';
 import { parseOverrides, setOverrides } from '../overrides.js';
 import { buildServer, parseAllowedOrigins } from './server.js';
 
@@ -34,7 +34,7 @@ beforeEach(() => {
   getDb();
   // Found as a name and as its key: one community, two aliases.
   addCandidate('memes.bso', 'seed', 'lists', 10);
-  addCandidate(KEY_A, 'ens', '0xnode', 20);
+  addCandidate(KEY_A, 'bso', '0xnode', 20);
   // The same pointer recorded under both aliases is one source.
   addCandidate('memes.bso', 'crosspost', 'board.bso', 25);
   addCandidate(KEY_A, 'crosspost', 'board.bso', 24);
@@ -87,12 +87,31 @@ test('the public list hides hidden communities and profiles, and merges aliases'
   assert.deepEqual(memes.aliases, [KEY_A, 'memes.bso'].sort());
   assert.deepEqual(
     memes.sources.map((s: { type: string; firstSeenAt: number }) => `${s.type}@${s.firstSeenAt}`),
-    ['seed@10', 'ens@20', 'crosspost@24'],
+    ['seed@10', 'bso@20', 'crosspost@24'],
   );
   assert.equal(memes.review, 'approved');
   assert.equal(memes.nsfw, false);
   assert.equal(body.communities[0].nsfw, true);
   assert.equal(memes.reason, undefined);
+});
+
+test('old aliases and cursor stay out of the API without exposing hidden communities', async () => {
+  addCandidate('old.eth', 'seed', 'lists', 10);
+  markResolved('old.eth', KEY_B, 30, 99);
+  community(KEY_B, 'old.eth');
+  setState('ens:cursor', '111');
+  setState('bso:cursor', '26527620');
+  const health = (await get('/api/health')).body;
+  assert.equal(health.candidates, 2);
+  assert.equal(health.bsoCursor, '26527620');
+  assert.equal(health.ensCursor, undefined);
+  const byKey = (await get(`/api/communities/${KEY_B}`)).body;
+  assert.equal(byKey.address, KEY_B);
+  assert.equal(byKey.name, null);
+  assert.deepEqual(byKey.aliases, []);
+  assert.equal((await get('/api/communities/old.eth')).status, 404);
+  setOverrides(parseOverrides([{ address: 'old.eth', status: 'hidden' }]));
+  assert.equal((await get(`/api/communities/${KEY_B}`)).status, 404);
 });
 
 test('filters: review, pseudonymous, uiType, paging', async () => {
@@ -154,6 +173,10 @@ test('a submitted address becomes a candidate credited to the API', async () => 
   assert.ok(getCandidate('new.bso'));
   assert.deepEqual(sourcesByAddress().get('new.bso')?.map((s) => `${s.type}:${s.via}`), ['submission:api']);
 
+  const oldName = await submit({ address: 'new.eth' });
+  assert.equal(oldName.status, 400);
+  assert.equal(oldName.body.error, 'expected a .bso name or an IPNS public key');
+  assert.equal(getCandidate('new.eth'), undefined);
   assert.equal((await submit({ address: 'https://example.com' })).status, 400);
   assert.equal((await submit({})).status, 400);
 });

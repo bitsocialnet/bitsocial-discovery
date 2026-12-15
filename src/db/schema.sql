@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS candidates (
 CREATE INDEX IF NOT EXISTS idx_candidates_due ON candidates(next_check_at);
 CREATE INDEX IF NOT EXISTS idx_candidates_key ON candidates(public_key);
 
+-- Retain legacy aliases for operator verdicts, but never queue or list them as candidates.
+CREATE TEMP VIEW IF NOT EXISTS active_candidates AS
+  SELECT * FROM candidates WHERE address NOT LIKE '%.eth';
+
 -- Communities that resolved at least once, keyed by their IPNS public key.
 -- Metadata only: discovery never stores posts.
 CREATE TABLE IF NOT EXISTS communities (
@@ -31,7 +35,7 @@ CREATE TABLE IF NOT EXISTS communities (
   last_resolved_at  INTEGER NOT NULL
 );
 
--- How each address was found. `via` is the source URL, the ENS node, or the
+-- How each address was found. `via` is the source URL, the .bso namehash, or the
 -- community whose content pointed at it, so rows stay bounded by communities,
 -- not comments.
 CREATE TABLE IF NOT EXISTS sources (
@@ -52,7 +56,7 @@ CREATE TABLE IF NOT EXISTS followed_comments (
   fetched_at        INTEGER NOT NULL
 );
 
--- Cursors: the ENS block reached, the newest comment read from each indexer.
+-- Cursors: the .bso registry block reached, the newest comment read from each indexer.
 CREATE TABLE IF NOT EXISTS state (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL

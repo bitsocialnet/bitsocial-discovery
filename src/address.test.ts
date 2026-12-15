@@ -6,8 +6,8 @@ const KEY = '12D3KooWNv5HzmkcKZkxMn1SrfMyozTdTJSr7kA1bzEKKa7PTS5N';
 const BASE36 = 'k51qzi5uqu5dl6dk0zoaocksijnghdrkxir5m5yfcodish4df6re6v3wbl6njm';
 
 test('domains and both IPNS key forms are addresses; other strings are not', () => {
-  for (const ok of ['memes.bso', 'Memes.BSO', 'news-posting.eth', 'sub.name.eth', KEY, BASE36]) assert.ok(isAddress(ok), ok);
-  for (const bad of ['memes', 'memes.com', '-bad.bso', `${KEY}x`, 'QmULtQscGrFmc4qcZDbsZMFxyJT1qT3qQVZ28Vc1YhbwLq', '']) {
+  for (const ok of ['memes.bso', 'Memes.BSO', 'news-posting.bso', 'sub.name.bso', KEY, BASE36]) assert.ok(isAddress(ok), ok);
+  for (const bad of ['memes', 'memes.com', 'news-posting.eth', 'sub.name.ETH', '-bad.bso', `${KEY}x`, 'QmULtQscGrFmc4qcZDbsZMFxyJT1qT3qQVZ28Vc1YhbwLq', '']) {
     assert.ok(!isAddress(bad), bad);
   }
 });
@@ -15,15 +15,16 @@ test('domains and both IPNS key forms are addresses; other strings are not', () 
 test('normalizeAddress lowercases domains but keeps key case', () => {
   assert.equal(normalizeAddress(' Memes.BSO '), 'memes.bso');
   assert.equal(normalizeAddress(KEY), KEY);
+  assert.equal(normalizeAddress('Example.ETH'), 'Example.ETH');
 });
 
 test('addressesInText finds domains, keys and URLs, deduplicated', () => {
-  const text = `Try Funny.bso and funny.bso. Also https://seedit.app/#/s/${KEY} and ${BASE36}, plus art.eth!`;
-  assert.deepEqual(addressesInText(text).sort(), [BASE36, KEY, 'art.eth', 'funny.bso'].sort());
+  const text = `Try Funny.bso and funny.bso. Also https://seedit.app/#/s/${KEY} and ${BASE36}, plus art.eth and sub.art.bso!`;
+  assert.deepEqual(addressesInText(text).sort(), [BASE36, KEY, 'sub.art.bso', 'funny.bso'].sort());
 });
 
 test('addressesInText skips emails, longer hostnames and partial tokens', () => {
-  assert.deepEqual(addressesInText('mail me@vitalik.eth or see name.bso.example.com and foo.bsox'), []);
+  assert.deepEqual(addressesInText('mail me@vitalik.eth or me@art.bso or see name.bso.example.com and foo.bsox'), []);
   assert.deepEqual(addressesInText(`x${KEY}`), []);
 });
 

@@ -45,6 +45,13 @@ const PRECEDENCE: ReviewStatus[] = ['blocked', 'hidden', 'listed', 'approved'];
 
 let overrides = new Map<string, Override>();
 
+// Older databases stored lowercase .eth aliases. Preserve existing review decisions
+// for those rows without treating any .eth name as a .bso name or a new candidate.
+function overrideKey(address: string): string {
+  const key = normalizeAddress(address);
+  return /\.eth$/i.test(key) ? key.toLowerCase() : key;
+}
+
 /** Normalize parsed JSON into per-address overrides; invalid entries are skipped. */
 export function parseOverrides(data: unknown): Map<string, Override> {
   if (!Array.isArray(data)) throw new Error('overrides must be a JSON array');
@@ -64,7 +71,7 @@ export function parseOverrides(data: unknown): Map<string, Override> {
     }
     if (typeof o.nsfw === 'boolean') entry.nsfw = o.nsfw;
     if (typeof o.reason === 'string') entry.reason = o.reason;
-    out.set(normalizeAddress(o.address), entry);
+    out.set(overrideKey(o.address), entry);
   }
   return out;
 }
@@ -83,7 +90,7 @@ export function overrideFor(addresses: Iterable<string>): Override {
   let nsfw: boolean | undefined;
   const reasons: string[] = [];
   for (const address of addresses) {
-    const o = overrides.get(normalizeAddress(address));
+    const o = overrides.get(overrideKey(address));
     if (!o) continue;
     if (o.status && (!status || PRECEDENCE.indexOf(o.status) < PRECEDENCE.indexOf(status))) status = o.status;
     if (o.nsfw !== undefined) nsfw = nsfw === true || o.nsfw;

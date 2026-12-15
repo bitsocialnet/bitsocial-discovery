@@ -1,7 +1,7 @@
 /**
  * The discovery loop.
  *
- * Sources (seeds, submissions, indexers, ENS) put addresses into `candidates`.
+ * Sources (seeds, submissions, indexers, .bso registry) put addresses into `candidates`.
  * Each due candidate is fetched once through the PKC client: a community that
  * resolves has its metadata stored and its record harvested for pointers to
  * more communities (mentions, crossposts, author chains), which become new
@@ -9,13 +9,14 @@
  * ones with exponential backoff, so the set keeps growing as the network
  * links itself together and keeps track of who is still alive.
  *
- * Empty by default: with no seeds, lists, indexers or ENS RPC configured there
+ * Empty by default: with no seeds, lists, indexers or Ethereum RPC configured there
  * is nothing to start from and the loop stays idle.
  */
-import { isAddress, normalizeAddress } from './address.js';
+import { hasBsoSuffix, isPublicKey, normalizeAddress } from './address.js';
 import { config, hasConfiguredSources } from './config.js';
 import {
   addCandidate,
+  aliasesForKey,
   deferCandidate,
   dropUnresolvedSubmission,
   dueCandidates,
@@ -33,7 +34,7 @@ import {
 import { communityAddressesOf, emptyHarvest, harvestComment, harvestCommunity, type Harvest } from './harvest.js';
 import { overrideFor } from './overrides.js';
 import { getPkcClient, resetPkcClient, type PkcClient } from './pkc/client.js';
-import { scanEns, viemEnsChain, type EnsChain } from './sources/ens.js';
+import { scanBso, viemBsoChain, type BsoChain } from './sources/bso.js';
 import { indexerCommentsSince, indexerCommunities } from './sources/indexer.js';
 import { loadAddresses } from './sources/lists.js';
 import { errorMessage, nowSec, runWithConcurrency, TimeoutError, withTimeout } from './util.js';
@@ -51,15 +52,15 @@ const PKC_RECYCLE_TIMEOUT_MS = 10_000;
  */
 export const SUBMISSION_GIVE_UP_FAILURES = 10;
 
-/** Seams for tests: the PKC client and the ENS chain. */
+/** Seams for tests: the PKC client and the .bso registry. */
 export interface Deps {
   pkc: () => Promise<PkcClient>;
-  ens: () => EnsChain | null;
+  bso: () => BsoChain | null;
 }
 
 const defaultDeps: Deps = {
   pkc: getPkcClient,
-  ens: () => (config.ethRpcUrl ? viemEnsChain(config.ethRpcUrl) : null),
+  bso: () => (config.ethRpcUrl ? viemBsoChain(config.ethRpcUrl) : null),
 };
 
 let deps = defaultDeps;
@@ -70,7 +71,10 @@ export function setDepsForTest(next: Partial<Deps> | null): void {
 
 function addAll(addresses: Iterable<string>, type: SourceType, via: string, now: number): number {
   let added = 0;
-  for (const address of addresses) if (addCandidate(normalizeAddress(address), type, via, now)) added++;
+  for (const address of addresses) {
+    if (!hasBsoSuffix(address) && !isPublicKey(address)) continue;
+    if (addCandidate(normalizeAddress(address), type, via, now)) added++;
+  }
   return added;
 }
 
@@ -112,7 +116,7 @@ export async function followChains(starts: Iterable<string>, via: string, deadli
         }
         const signed = comment?.raw?.comment ?? comment;
         const communities = communityAddressesOf(signed);
-        if (!communities.length && typeof comment?.communityAddress === 'string') communities.push(comment.communityAddress);
+        if (!communities.length && signed !== comment) communities.push(...communityAddressesOf(comment));
         const previous = signed?.author?.previousCommentCid ?? comment?.author?.previousCommentCid;
         hopRow = {
           community_address: communities.join(',') || null,
@@ -157,7 +161,8 @@ function num(value: unknown): number | null {
 export async function checkCandidate(row: CandidateRow): Promise<void> {
   const { address } = row;
   const now = nowSec();
-  const known = [address, ...(row.public_key ? [row.public_key] : [])];
+  const knownKey = row.public_key ?? (isPublicKey(address) ? address : null);
+  const known = knownKey ? [address, knownKey, ...aliasesForKey(knownKey)] : [address];
   if (overrideFor(known).status === 'blocked') {
     deferCandidate(address, now + Math.ceil(config.retryMaxMs / 1000));
     return;
@@ -179,18 +184,20 @@ export async function checkCandidate(row: CandidateRow): Promise<void> {
   }
 
   // pkc-js derives publicKey from the record's signature; a key-shaped address is the only fallback.
-  const publicKey = str(community?.publicKey) ?? (isAddress(address) && !/\.(?:bso|eth)$/.test(address) ? address : null);
-  if (!publicKey) {
+  const publicKey = str(community?.publicKey) ?? address;
+  if (!isPublicKey(publicKey)) {
     markFailed(address, 'community has no public key', now, now + backoffSeconds((row.failures ?? 0) + 1));
     return;
   }
   // A record can claim any name; only one that resolves back to this key is its address.
-  const name = community?.nameResolved === false ? null : str(community?.name);
+  const claimed = str(community?.name);
+  const name = community?.nameResolved !== false && claimed && hasBsoSuffix(claimed) ? normalizeAddress(claimed) : null;
   const isNew = !hasCommunity(publicKey);
+  if (publicKey !== knownKey) known.push(...aliasesForKey(publicKey));
   upsertCommunity({
     public_key: publicKey,
-    address: name ? normalizeAddress(name) : publicKey,
-    name: name ? normalizeAddress(name) : null,
+    address: name ?? publicKey,
+    name,
     title: str(community?.title),
     description: str(community?.description),
     created_at: num(community?.createdAt),
@@ -240,22 +247,22 @@ async function readIndexer(baseUrl: string): Promise<void> {
   }
 }
 
-async function readEns(): Promise<void> {
-  const chain = deps.ens();
+async function readBso(): Promise<void> {
+  const chain = deps.bso();
   if (!chain) return;
   try {
-    const saved = getState('ens:cursor');
-    await scanEns({
+    const saved = getState('bso:cursor');
+    await scanBso({
       chain,
-      fromBlock: config.ensFromBlock,
-      maxRange: BigInt(config.ensMaxBlockRange),
+      fromBlock: config.bsoFromBlock,
+      maxRange: BigInt(config.bsoMaxBlockRange),
       cursor: saved === undefined ? undefined : BigInt(saved),
-      saveCursor: (block) => setState('ens:cursor', block.toString()),
-      onRecord: ({ node, publicKey }) => addCandidate(publicKey, 'ens', node, nowSec()),
+      saveCursor: (block) => setState('bso:cursor', block.toString()),
+      onRecord: ({ node, publicKey }) => addCandidate(publicKey, 'bso', node, nowSec()),
       log: (message) => console.log(message),
     });
   } catch (err) {
-    console.error(`[ens] ${errorMessage(err)}`);
+    console.error(`[bso] ${errorMessage(err)}`);
   }
 }
 
@@ -271,7 +278,7 @@ export async function refreshSources(): Promise<void> {
     for (const source of config.seedsSources) await readList(source, 'seed');
     if (config.submissionsSource) await readList(config.submissionsSource, 'submission');
     for (const url of config.indexerUrls) await readIndexer(url);
-    await readEns();
+    await readBso();
     lastRefreshAt = nowSec();
   } finally {
     refreshing = false;

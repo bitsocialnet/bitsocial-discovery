@@ -6,8 +6,11 @@ import {
   deferCandidate,
   getCandidate,
   getDb,
+  getState,
+  markResolved,
   recordSubmission,
   resetDbForTest,
+  setState,
   sourcesByAddress,
 } from './db/index.js';
 import { backoffSeconds, refreshSources, setDepsForTest, SUBMISSION_GIVE_UP_FAILURES, tick } from './discover.js';
@@ -61,6 +64,7 @@ afterEach(() => {
   setDepsForTest(null);
   setOverrides(new Map());
   mutableConfig.indexerUrls = [];
+  mutableConfig.seeds = [];
 });
 
 const seedCommunity = {
@@ -183,10 +187,71 @@ test('a blocked address is never fetched; a blocked key is stored but not harves
 
 test('a name the record claims but does not resolve to its key is not used as the address', async () => {
   fakePkc({ [KEY_B]: { address: 'spoof.bso', name: 'spoof.bso', nameResolved: false, publicKey: KEY_B } });
-  addCandidate(KEY_B, 'ens', '0xnode', nowSec());
+  addCandidate(KEY_B, 'bso', '0xnode', nowSec());
   await tick();
   const row = getDb().prepare('SELECT address, name FROM communities').get() as { address: string; name: string | null };
   assert.deepEqual({ ...row }, { address: KEY_B, name: null });
+});
+
+test('a new registry scan starts at deployment even with an old cursor and resumes independently', async () => {
+  const node = `0x${'ab'.repeat(32)}` as const;
+  const scans: [bigint, bigint][] = [];
+  let head = 26_527_640n;
+  setState('ens:cursor', '27000000');
+  setDepsForTest({
+    bso: () => ({
+      blockNumber: async () => head,
+      textChangedNodes: async (from, to) => {
+        scans.push([from, to]);
+        return [node];
+      },
+      bitsocialText: async () => KEY_A,
+    }),
+  });
+  await refreshSources();
+  assert.deepEqual(scans, [[26_527_619n, 26_527_628n]]);
+  assert.deepEqual(sourcesOf(KEY_A), [`bso:${node}`]);
+  head += 1n;
+  await refreshSources();
+  assert.deepEqual(scans[1], [26_527_629n, 26_527_629n]);
+  assert.equal(getState('bso:cursor'), '26527629');
+  assert.equal(getState('ens:cursor'), '27000000');
+});
+
+test('legacy names cannot enter the queue via seeds, saved candidates, claimed names or previous comments', async () => {
+  const calls = fakePkc(
+    { [KEY_A]: { ...seedCommunity, name: 'legacy.eth', nameResolved: true } },
+    { [CID_1]: { raw: { comment: {} }, communityAddress: 'from-comment.eth' } },
+  );
+  addCandidate('saved.eth', 'seed', 'SEEDS', 0);
+  mutableConfig.seeds = ['bad.eth', KEY_A];
+  await refreshSources();
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
+  assert.equal(getCandidate('bad.eth'), undefined);
+  assert.equal(getCandidate('from-comment.eth'), undefined);
+  const row = getDb().prepare('SELECT address, name FROM communities').get();
+  assert.deepEqual(row, { address: KEY_A, name: null });
+});
+
+test('an explicit seed and a resolved name keep Unicode .bso labels', async () => {
+  mutableConfig.seeds = ['café.bso'];
+  const calls = fakePkc({ 'café.bso': { name: 'café.bso', nameResolved: true, publicKey: KEY_A } });
+  await refreshSources();
+  await tick();
+  assert.deepEqual(calls.communities, ['café.bso']);
+  assert.deepEqual(getDb().prepare('SELECT address, name FROM communities').get(), { address: 'café.bso', name: 'café.bso' });
+});
+
+test('a blocked historical alias still protects its key during a registry scan', async () => {
+  addCandidate('legacy.eth', 'seed', 'SEEDS', 1);
+  markResolved('legacy.eth', KEY_A, 1, 2);
+  setOverrides(parseOverrides([{ address: 'legacy.eth', status: 'blocked' }]));
+  const calls = fakePkc({ [KEY_A]: seedCommunity });
+  addCandidate(KEY_A, 'bso', '0xnode', nowSec());
+  await tick();
+  assert.deepEqual(calls.communities, []);
+  assert.equal(getCandidate('friend.bso'), undefined);
 });
 
 test('refreshSources reads indexer communities and credits comment pointers to their community', async () => {
@@ -195,7 +260,7 @@ test('refreshSources reads indexer communities and credits comment pointers to t
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = String(input);
-    if (url.endsWith('/api/communities')) return new Response(JSON.stringify({ communities: [{ address: 'indexed.bso' }] }));
+    if (url.endsWith('/api/communities')) return new Response(JSON.stringify({ communities: [{ address: 'indexed.bso' }, { address: 'bad.eth' }] }));
     return new Response(
       JSON.stringify({
         posts: [
@@ -217,6 +282,7 @@ test('refreshSources reads indexer communities and credits comment pointers to t
   } finally {
     globalThis.fetch = realFetch;
   }
+  assert.equal(getCandidate('bad.eth'), undefined);
   assert.deepEqual(sourcesOf('indexed.bso'), ['indexer:https://idx.example']);
   assert.deepEqual(sourcesOf('elsewhere.bso'), ['mention:indexed.bso']);
   assert.deepEqual(sourcesOf('origin.bso'), ['crosspost:indexed.bso']);

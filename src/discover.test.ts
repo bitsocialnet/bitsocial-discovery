@@ -510,6 +510,7 @@ test('the end-of-tick client recycle leaves alone a client a source refresh is s
     setPkcClientForTest(null);
   }
   assert.deepEqual(sourcesOf('chained.bso'), ['author-chain:indexed.bso']);
+  assert.equal(destroyed, 1, 'release the client when the last active refresh finishes, even without another tick');
 });
 
 test('lifting a block makes the community due again at once', async () => {

@@ -28,7 +28,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { normalizeAddress } from './address.js';
 import { config } from './config.js';
-import { getState, requeueCandidatesOf, setState } from './db/index.js';
+import { getDb, getState, requeueCandidatesOf, setState } from './db/index.js';
 import { errorMessage, nowSec } from './util.js';
 
 export const REVIEW_STATUSES = ['approved', 'listed', 'hidden', 'blocked'] as const;
@@ -140,14 +140,28 @@ function blockedIn(verdicts: Map<string, Override>): string[] {
  * was down has to count as lifted too.
  */
 function applyOverrides(next: Map<string, Override>): void {
-  const before = new Set(blockedIn(overrides));
+  // Enforce the new file at once, even while SQLite is busy. Keep every previously
+  // blocked key until the schedule and the persisted block list commit together.
+  pendingBlocks ??= new Set();
+  for (const address of blockedIn(overrides)) pendingBlocks.add(address);
   setOverrides(next);
+  syncBlocks();
+}
+
+let pendingBlocks: Set<string> | undefined;
+
+function syncBlocks(): void {
+  if (!pendingBlocks) return;
+  const before = pendingBlocks;
   try {
-    const saved = getState(APPLIED_BLOCKS_STATE);
-    for (const address of saved ? (JSON.parse(saved) as string[]) : []) before.add(address);
-    const lifted = [...before].filter((address) => next.get(address)?.status !== 'blocked');
-    if (lifted.length) requeueCandidatesOf(lifted, nowSec());
-    setState(APPLIED_BLOCKS_STATE, JSON.stringify(blockedIn(next)));
+    getDb().transaction(() => {
+      const saved = getState(APPLIED_BLOCKS_STATE);
+      for (const address of saved ? (JSON.parse(saved) as string[]) : []) before.add(address);
+      const lifted = [...before].filter((address) => overrides.get(address)?.status !== 'blocked');
+      if (lifted.length) requeueCandidatesOf(lifted, nowSec());
+      setState(APPLIED_BLOCKS_STATE, JSON.stringify(blockedIn(overrides)));
+    })();
+    pendingBlocks = undefined;
   } catch (err) {
     console.error(`[overrides] could not re-queue unblocked communities: ${errorMessage(err)}`);
   }
@@ -155,6 +169,7 @@ function applyOverrides(next: Map<string, Override>): void {
 
 /** Check the file's mtime and (re)apply it when it changed. Exported for tests. */
 export async function pollOverrides(source = config.overridesSource): Promise<void> {
+  syncBlocks();
   if (!source) return;
   let mtimeMs: number;
   try {
@@ -196,6 +211,7 @@ export async function startOverrides(): Promise<void> {
   if (!source) {
     // No review file any more: the blocks an earlier run applied are lifted.
     applyOverrides(new Map());
+    if (pendingBlocks) throw new Error('Could not restore the discovery schedule without a review file');
     return;
   }
   lastMtimeMs = null;

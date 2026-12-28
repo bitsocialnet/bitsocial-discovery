@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { addCandidate, deferCandidate, getCandidate, getDb } from './db/index.js';
 import { config } from './config.js';
 import {
   overrideFor,
@@ -142,3 +143,37 @@ test(
     }
   },
 );
+
+for (const removed of [false, true]) {
+  test(`retries a rolled-back unblock after the file was ${removed ? 'deleted' : 'edited'}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'discovery-unblock-retry-'));
+    const file = join(dir, 'overrides.json');
+    const address = removed ? 'deleted.bso' : 'updated.bso';
+    const db = getDb();
+    const deferred = 9_999_999_999;
+    try {
+      addCandidate(address, 'seed', 'SEEDS', 0);
+      deferCandidate(address, deferred);
+      await writeFile(file, JSON.stringify([{ address, status: 'blocked' }]));
+      await utimes(file, 1000, 1000);
+      await pollOverrides(file);
+      if (removed) await rm(file);
+      else {
+        await writeFile(file, '[]');
+        await utimes(file, 2000, 2000);
+      }
+      db.exec(`CREATE TRIGGER reject_state BEFORE INSERT ON state BEGIN SELECT RAISE(ABORT, 'locked'); END`);
+      await pollOverrides(file);
+      assert.equal(getCandidate(address)?.next_check_at, deferred, 'no partial requeue before saving the block set');
+      db.exec('DROP TRIGGER reject_state');
+      await pollOverrides(file);
+      assert.ok(getCandidate(address)!.next_check_at < deferred, 'the unchanged source is retried');
+      deferCandidate(address, deferred);
+      await pollOverrides(file);
+      assert.equal(getCandidate(address)?.next_check_at, deferred, 'a successful requeue is not repeated');
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS reject_state');
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

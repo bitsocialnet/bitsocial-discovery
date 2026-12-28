@@ -321,6 +321,7 @@ export async function refreshSources(): Promise<void> {
     lastRefreshAt = nowSec();
   } finally {
     refreshing = false;
+    if (!ticking && recyclePending) await recyclePkcClient();
   }
 }
 
@@ -331,14 +332,16 @@ export function lastSourcesRefreshAt(): number | null {
 // ── the loop ────────────────────────────────────────────────────────────────
 
 let ticking = false;
+let recyclePending = false;
 
 /**
  * pkc-js keeps every community and comment it loaded until the client is
  * destroyed (see bitsocial-indexer's crawler), so a tick that used the client
  * retires it and the next one reconnects. Not while refreshSources is walking
- * author chains on the same client: a later tick recycles it instead.
+ * author chains on the same client. The last user to finish performs the recycle.
  */
 async function recyclePkcClient(): Promise<void> {
+  recyclePending = false;
   try {
     await withTimeout(resetPkcClient({ quiet: true }), PKC_RECYCLE_TIMEOUT_MS, 'PKC client recycle');
   } catch (err) {
@@ -364,8 +367,9 @@ export async function tick(): Promise<number> {
       }
     });
   } finally {
-    if (checked && deps.pkc === defaultDeps.pkc && !refreshing) await recyclePkcClient();
+    if (checked && deps.pkc === defaultDeps.pkc) recyclePending = true;
     ticking = false;
+    if (!refreshing && recyclePending) await recyclePkcClient();
   }
   return checked;
 }

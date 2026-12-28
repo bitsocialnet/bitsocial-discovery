@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { overrideFor, parseOverrides, pollOverrides, setOverrides } from './overrides.js';
+import { addCandidate, deferCandidate, getCandidate, getDb } from './db/index.js';
+import { config } from './config.js';
+import {
+  overrideFor,
+  parseOverrides,
+  pollOverrides,
+  setOverrides,
+  startOverrides,
+  stopOverrides,
+} from './overrides.js';
 
 test('legacy review entries still match stored aliases without applying to a different .bso name', () => {
   setOverrides(parseOverrides([{ address: 'Old.ETH', status: 'blocked' }]));
@@ -37,6 +46,24 @@ test('overrideFor merges aliases: strictest status, NSFW if any alias says so', 
   setOverrides(new Map());
 });
 
+test('overrideFor takes only restrictions from a name a record claims without proof', () => {
+  setOverrides(
+    parseOverrides([
+      { address: 'approved.bso', status: 'approved', nsfw: false },
+      { address: 'listed.bso', status: 'listed', nsfw: true },
+      { address: 'hidden.bso', status: 'hidden', reason: 'spam' },
+      { address: 'blocked.bso', status: 'blocked' },
+      { address: 'key', status: 'listed', nsfw: false },
+    ]),
+  );
+  assert.deepEqual(overrideFor(['key'], ['approved.bso']), { status: 'listed', nsfw: false });
+  assert.deepEqual(overrideFor(['key'], ['listed.bso']), { status: 'listed', nsfw: true });
+  assert.deepEqual(overrideFor(['key'], ['hidden.bso']), { status: 'hidden', nsfw: false, reason: 'spam' });
+  assert.deepEqual(overrideFor([], ['blocked.bso']), { status: 'blocked' });
+  assert.deepEqual(overrideFor([], ['approved.bso']), {});
+  setOverrides(new Map());
+});
+
 test('pollOverrides applies the file, reloads it on change and clears it when deleted', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'discovery-overrides-'));
   const file = join(dir, 'overrides.json');
@@ -65,3 +92,88 @@ test('pollOverrides applies the file, reloads it on change and clears it when de
     setOverrides(new Map());
   }
 });
+
+test('startOverrides refuses to start when the configured review file cannot be loaded', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'discovery-overrides-'));
+  const file = join(dir, 'overrides.json');
+  const mutableConfig = config as unknown as Record<string, unknown>;
+  mutableConfig.overridesSource = file;
+  try {
+    await assert.rejects(startOverrides(), /could not be loaded/, 'a missing file');
+    await writeFile(file, 'not json');
+    await assert.rejects(startOverrides(), /could not be loaded/, 'a broken file');
+
+    await writeFile(file, JSON.stringify([{ address: 'x.bso', status: 'blocked' }]));
+    await startOverrides();
+    assert.equal(overrideFor(['x.bso']).status, 'blocked');
+  } finally {
+    stopOverrides();
+    mutableConfig.overridesSource = '';
+    await rm(dir, { recursive: true, force: true });
+    setOverrides(new Map());
+  }
+});
+
+test(
+  'pollOverrides keeps the verdicts while the file cannot be read and clears them only once it is gone',
+  { skip: process.getuid?.() === 0 ? 'root reads files whatever their permissions' : false },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'discovery-overrides-'));
+    const mount = join(dir, 'config');
+    const file = join(mount, 'overrides.json');
+    try {
+      await mkdir(mount);
+      await writeFile(file, JSON.stringify([{ address: 'x.bso', status: 'blocked' }]));
+      await utimes(file, 3_000_000, 3_000_000);
+      await pollOverrides(file);
+      assert.equal(overrideFor(['x.bso']).status, 'blocked');
+
+      await chmod(mount, 0o000);
+      await pollOverrides(file);
+      assert.equal(overrideFor(['x.bso']).status, 'blocked', 'an unreadable file keeps the previous verdicts');
+
+      await chmod(mount, 0o700);
+      await rm(file);
+      await pollOverrides(file);
+      assert.deepEqual(overrideFor(['x.bso']), {});
+    } finally {
+      await chmod(mount, 0o700).catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+      setOverrides(new Map());
+    }
+  },
+);
+
+for (const removed of [false, true]) {
+  test(`retries a rolled-back unblock after the file was ${removed ? 'deleted' : 'edited'}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'discovery-unblock-retry-'));
+    const file = join(dir, 'overrides.json');
+    const address = removed ? 'deleted.bso' : 'updated.bso';
+    const db = getDb();
+    const deferred = 9_999_999_999;
+    try {
+      addCandidate(address, 'seed', 'SEEDS', 0);
+      deferCandidate(address, deferred);
+      await writeFile(file, JSON.stringify([{ address, status: 'blocked' }]));
+      await utimes(file, 1000, 1000);
+      await pollOverrides(file);
+      if (removed) await rm(file);
+      else {
+        await writeFile(file, '[]');
+        await utimes(file, 2000, 2000);
+      }
+      db.exec(`CREATE TRIGGER reject_state BEFORE INSERT ON state BEGIN SELECT RAISE(ABORT, 'locked'); END`);
+      await pollOverrides(file);
+      assert.equal(getCandidate(address)?.next_check_at, deferred, 'no partial requeue before saving the block set');
+      db.exec('DROP TRIGGER reject_state');
+      await pollOverrides(file);
+      assert.ok(getCandidate(address)!.next_check_at < deferred, 'the unchanged source is retried');
+      deferCandidate(address, deferred);
+      await pollOverrides(file);
+      assert.equal(getCandidate(address)?.next_check_at, deferred, 'a successful requeue is not repeated');
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS reject_state');
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

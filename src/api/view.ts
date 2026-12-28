@@ -11,6 +11,7 @@ import {
   allCommunities,
   sourcesByAddress,
   type CandidateRow,
+  type CommunityAliases,
   type CommunityRow,
   type SourceRow,
 } from '../db/index.js';
@@ -40,13 +41,20 @@ export interface CommunityView {
   reason?: string;
 }
 
-function view(row: CommunityRow, aliases: string[], sources: Map<string, SourceRow[]>, admin: boolean): CommunityView {
-  const addresses = [...new Set([row.address, row.public_key, ...(row.name ? [row.name] : []), ...aliases])];
-  const override = overrideFor(addresses);
+function view(row: CommunityRow, names: CommunityAliases | undefined, sources: Map<string, SourceRow[]>, admin: boolean): CommunityView {
+  const aliases = names?.resolved ?? [];
+  const addresses = new Set([row.public_key, ...aliases]);
+  if (isBsoName(row.address)) addresses.add(row.address);
+  if (row.name && isBsoName(row.name)) addresses.add(row.name);
+  // A historical name copied from an old record may never have resolved to this key.
+  const claims = new Set(names?.historical);
+  if (row.claimed_name) claims.add(row.claimed_name);
+  for (const address of addresses) claims.delete(address);
+  const override = overrideFor(addresses, claims);
   // A pointer names a community by both its name and its key, so the same
   // (type, via) is recorded once per alias; show it once, at its earliest.
   const earliest = new Map<string, SourceRow>();
-  for (const s of addresses.flatMap((a) => sources.get(a) ?? [])) {
+  for (const s of [...addresses].flatMap((a) => sources.get(a) ?? [])) {
     const key = `${s.type}\u0000${s.via}`;
     const seen = earliest.get(key);
     if (!seen || s.first_seen_at < seen.first_seen_at) earliest.set(key, s);
@@ -86,7 +94,7 @@ export function communityViews(admin: boolean): CommunityView[] {
   const aliases = aliasesByKey();
   const sources = sourcesByAddress();
   return allCommunities()
-    .map((row) => view(row, aliases.get(row.public_key) ?? [], sources, admin))
+    .map((row) => view(row, aliases.get(row.public_key), sources, admin))
     .filter((c) => admin || isPublic(c.review));
 }
 

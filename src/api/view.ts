@@ -3,6 +3,7 @@
  * was found under, how it was found, and the operator's verdict, combined.
  * Visibility rules live here so every endpoint applies the same ones.
  */
+import { isBsoName, isPublicKey } from '../address.js';
 import { config } from '../config.js';
 import {
   aliasesByKey,
@@ -10,6 +11,7 @@ import {
   allCommunities,
   sourcesByAddress,
   type CandidateRow,
+  type CommunityAliases,
   type CommunityRow,
   type SourceRow,
 } from '../db/index.js';
@@ -39,14 +41,20 @@ export interface CommunityView {
   reason?: string;
 }
 
-function view(row: CommunityRow, aliases: string[], sources: Map<string, SourceRow[]>, admin: boolean): CommunityView {
-  const addresses = [...new Set([row.address, row.public_key, ...(row.name ? [row.name] : []), ...aliases])];
-  // A name the record claims without proof can only restrict it (see overrideFor).
-  const override = overrideFor(addresses, row.claimed_name ? [row.claimed_name] : []);
+function view(row: CommunityRow, names: CommunityAliases | undefined, sources: Map<string, SourceRow[]>, admin: boolean): CommunityView {
+  const aliases = names?.resolved ?? [];
+  const addresses = new Set([row.public_key, ...aliases]);
+  if (isBsoName(row.address)) addresses.add(row.address);
+  if (row.name && isBsoName(row.name)) addresses.add(row.name);
+  // A historical name copied from an old record may never have resolved to this key.
+  const claims = new Set(names?.historical);
+  if (row.claimed_name) claims.add(row.claimed_name);
+  for (const address of addresses) claims.delete(address);
+  const override = overrideFor(addresses, claims);
   // A pointer names a community by both its name and its key, so the same
   // (type, via) is recorded once per alias; show it once, at its earliest.
   const earliest = new Map<string, SourceRow>();
-  for (const s of addresses.flatMap((a) => sources.get(a) ?? [])) {
+  for (const s of [...addresses].flatMap((a) => sources.get(a) ?? [])) {
     const key = `${s.type}\u0000${s.via}`;
     const seen = earliest.get(key);
     if (!seen || s.first_seen_at < seen.first_seen_at) earliest.set(key, s);
@@ -56,10 +64,10 @@ function view(row: CommunityRow, aliases: string[], sources: Map<string, SourceR
     .map((s) => ({ type: s.type, via: s.via, firstSeenAt: s.first_seen_at }));
   const safeForWork = row.safe_for_work === null ? null : row.safe_for_work === 1;
   return {
-    address: row.address,
+    address: isBsoName(row.address) ? row.address : row.public_key,
     publicKey: row.public_key,
-    name: row.name,
-    aliases,
+    name: row.name && isBsoName(row.name) ? row.name : null,
+    aliases: aliases.filter((address) => isBsoName(address) || isPublicKey(address)),
     title: row.title,
     description: row.description,
     createdAt: row.created_at,
@@ -86,7 +94,7 @@ export function communityViews(admin: boolean): CommunityView[] {
   const aliases = aliasesByKey();
   const sources = sourcesByAddress();
   return allCommunities()
-    .map((row) => view(row, aliases.get(row.public_key) ?? [], sources, admin))
+    .map((row) => view(row, aliases.get(row.public_key), sources, admin))
     .filter((c) => admin || isPublic(c.review));
 }
 

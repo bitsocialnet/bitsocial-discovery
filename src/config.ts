@@ -60,14 +60,14 @@ export const config = {
   submissionsPerHour: nonNegativeInt(process.env.SUBMISSIONS_PER_HOUR, 0, 'SUBMISSIONS_PER_HOUR'),
   /** Comma-separated bitsocial-indexer API base URLs to read communities and comments from. */
   indexerUrls: list(process.env.INDEXER_URLS),
-  /** Ethereum JSON-RPC URL for scanning ENS `bitsocial` text records. Empty = no ENS scan. */
+  /** Ethereum mainnet RPC for the .bso registry. Empty disables the scan. */
   ethRpcUrl: process.env.ETH_RPC_URL ?? '',
-  /** First block the ENS scan reads. The default predates every `bitsocial` record. */
-  ensFromBlock: BigInt(process.env.ENS_FROM_BLOCK ?? 23_085_558),
+  /** Start at the BSIP-13 registry deployment block unless configured otherwise. */
+  bsoFromBlock: BigInt(nonNegativeInt(process.env.BSO_FROM_BLOCK, 26_527_619, 'BSO_FROM_BLOCK')),
   /** Largest eth_getLogs block span; shrinks on its own when a provider refuses it. */
-  ensMaxBlockRange: nonNegativeInt(process.env.ENS_MAX_BLOCK_RANGE, 50_000, 'ENS_MAX_BLOCK_RANGE') || 50_000,
+  bsoMaxBlockRange: nonNegativeInt(process.env.BSO_MAX_BLOCK_RANGE, 50_000, 'BSO_MAX_BLOCK_RANGE') || 50_000,
 
-  /** How often seeds, submissions, indexers and ENS are read again. */
+  /** How often seeds, submissions, indexers and the .bso registry are read again. */
   sourcesRefreshMs: positiveDuration(process.env.SOURCES_REFRESH_MS, HOUR, 'SOURCES_REFRESH_MS'),
 
   // ── checking candidates ───────────────────────────────────────────────────

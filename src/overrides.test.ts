@@ -13,6 +13,12 @@ import {
   stopOverrides,
 } from './overrides.js';
 
+test('legacy review entries still match stored aliases without applying to a different .bso name', () => {
+  setOverrides(parseOverrides([{ address: 'Old.ETH', status: 'blocked' }]));
+  assert.equal(overrideFor(['old.eth']).status, 'blocked');
+  assert.deepEqual(overrideFor(['old.bso']), {});
+});
+
 test('parseOverrides keeps valid entries and skips the rest', () => {
   const parsed = parseOverrides([
     { address: 'A.bso', status: 'approved', nsfw: false },

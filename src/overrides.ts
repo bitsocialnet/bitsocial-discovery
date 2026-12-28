@@ -47,6 +47,13 @@ const PRECEDENCE: ReviewStatus[] = ['blocked', 'hidden', 'listed', 'approved'];
 
 let overrides = new Map<string, Override>();
 
+// Older databases stored lowercase .eth aliases. Preserve existing review decisions
+// for those rows without treating any .eth name as a .bso name or a new candidate.
+function overrideKey(address: string): string {
+  const key = normalizeAddress(address);
+  return /\.eth$/i.test(key) ? key.toLowerCase() : key;
+}
+
 /** Normalize parsed JSON into per-address overrides; invalid entries are skipped. */
 export function parseOverrides(data: unknown): Map<string, Override> {
   if (!Array.isArray(data)) throw new Error('overrides must be a JSON array');
@@ -66,7 +73,7 @@ export function parseOverrides(data: unknown): Map<string, Override> {
     }
     if (typeof o.nsfw === 'boolean') entry.nsfw = o.nsfw;
     if (typeof o.reason === 'string') entry.reason = o.reason;
-    out.set(normalizeAddress(o.address), entry);
+    out.set(overrideKey(o.address), entry);
   }
   return out;
 }
@@ -98,11 +105,11 @@ export function overrideFor(addresses: Iterable<string>, claims: Iterable<string
     if (o.reason) reasons.push(o.reason);
   };
   for (const address of addresses) {
-    const o = overrides.get(normalizeAddress(address));
+    const o = overrides.get(overrideKey(address));
     if (o) apply(o);
   }
   for (const address of claims) {
-    const o = overrides.get(normalizeAddress(address));
+    const o = overrides.get(overrideKey(address));
     const restricts = o?.status !== undefined && CLAIM_STATUSES.includes(o.status);
     if (!o || (!restricts && o.nsfw !== true)) continue;
     apply({ status: restricts ? o.status : undefined, nsfw: o.nsfw || undefined, reason: o.reason });

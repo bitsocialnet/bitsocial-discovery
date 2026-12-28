@@ -9,7 +9,8 @@ const CID_2 = 'QmemhNu7rQum2TCKHJn1h7UqUmtRV1jtcdLXNfoXCt7nn5';
 
 test('communityAddressesOf returns every well-formed identifier of a signed comment', () => {
   assert.deepEqual(communityAddressesOf({ communityName: 'Art.bso', communityPublicKey: KEY_A }).sort(), ['art.bso', KEY_A].sort());
-  assert.deepEqual(communityAddressesOf({ subplebbitAddress: 'old.eth' }), ['old.eth']);
+  assert.deepEqual(communityAddressesOf({ subplebbitAddress: 'old.bso' }), ['old.bso']);
+  assert.deepEqual(communityAddressesOf({ subplebbitAddress: 'old.eth', communityPublicKey: KEY_A }), [KEY_A]);
   assert.deepEqual(communityAddressesOf({ communityAddress: 'not an address' }), []);
 });
 
@@ -44,7 +45,7 @@ test('harvestComment ignores a malformed previousCommentCid', () => {
 test('harvestCommunity walks description, rules, preloaded posts and their preloaded replies', () => {
   const community = {
     description: 'sister community: sister.bso',
-    rules: ['no spam', 'ask in help.eth'],
+    rules: ['no spam', 'ask in help.bso, ignore help.eth'],
     posts: {
       pages: {
         hot: {
@@ -59,7 +60,7 @@ test('harvestCommunity walks description, rules, preloaded posts and their prelo
     },
   };
   const h = harvestCommunity(community);
-  assert.deepEqual([...h.mentions].sort(), ['help.eth', 'post.bso', 'reply.bso', 'sister.bso']);
+  assert.deepEqual([...h.mentions].sort(), ['help.bso', 'post.bso', 'reply.bso', 'sister.bso']);
   assert.deepEqual([...h.previousCommentCids], [CID_2]);
 });
 

@@ -9,7 +9,7 @@ export type SourceType =
   | 'seed'
   | 'submission'
   | 'indexer'
-  | 'ens'
+  | 'bso'
   | 'author-chain'
   | 'crosspost'
   | 'mention';
@@ -180,7 +180,7 @@ export function getCandidate(address: string): CandidateRow | undefined {
 
 export function dueCandidates(now: number, limit: number): CandidateRow[] {
   return getDb()
-    .prepare('SELECT * FROM candidates WHERE next_check_at <= ? ORDER BY next_check_at, address LIMIT ?')
+    .prepare('SELECT * FROM active_candidates WHERE next_check_at <= ? ORDER BY next_check_at, address LIMIT ?')
     .all(now, limit) as CandidateRow[];
 }
 
@@ -243,6 +243,28 @@ export function saveFollowedComment(cid: string, communityAddress: string | null
     .run(cid, communityAddress, previousCid, now);
 }
 
+const DAY_SECONDS = 86_400;
+
+/** An expired parent can restore its entire subtree during the 90-day renewal grace period. */
+export function trackBsoRecord(node: string, empty: boolean, now: number): void {
+  const database = getDb();
+  if (!empty) {
+    database.prepare('DELETE FROM bso_retries WHERE node = ?').run(node);
+    return;
+  }
+  database
+    .prepare(`INSERT INTO bso_retries (node, next_check_at, retry_until) VALUES (?, ?, ?)
+      ON CONFLICT(node) DO UPDATE SET next_check_at = excluded.next_check_at`)
+    .run(node, now + DAY_SECONDS, now + 90 * DAY_SECONDS);
+  // Even after a long outage, make one final read before dropping an expired retry.
+  database.prepare('DELETE FROM bso_retries WHERE node = ? AND retry_until <= ?').run(node, now);
+}
+
+export function dueBsoRetries(now: number): `0x${string}`[] {
+  return getDb().prepare('SELECT node FROM bso_retries WHERE next_check_at <= ? ORDER BY next_check_at LIMIT 100')
+    .pluck().all(now) as `0x${string}`[];
+}
+
 export function getState(key: string): string | undefined {
   return (getDb().prepare('SELECT value FROM state WHERE key = ?').get(key) as { value: string } | undefined)?.value;
 }
@@ -256,7 +278,7 @@ export function allCommunities(): CommunityRow[] {
 }
 
 export function allCandidates(): CandidateRow[] {
-  return getDb().prepare('SELECT * FROM candidates ORDER BY first_seen_at DESC, address').all() as CandidateRow[];
+  return getDb().prepare('SELECT * FROM active_candidates ORDER BY first_seen_at DESC, address').all() as CandidateRow[];
 }
 
 /**
@@ -272,7 +294,8 @@ export function addressesOfKey(publicKey: string): string[] {
     | undefined;
   if (community) out.add(community.address);
   if (community?.name) out.add(community.name);
-  const aliases = database.prepare('SELECT address FROM candidates WHERE public_key = ?').all(publicKey) as { address: string }[];
+  const aliases = database.prepare(`SELECT address FROM candidates WHERE public_key = ?
+    UNION SELECT address FROM legacy_aliases WHERE public_key = ?`).all(publicKey, publicKey) as { address: string }[];
   for (const { address } of aliases) out.add(address);
   return [...out];
 }
@@ -300,6 +323,9 @@ export function requeueCandidatesOf(addresses: string[], now: number): number {
            SELECT address FROM listed
            UNION SELECT public_key FROM candidates
              WHERE address IN (SELECT address FROM listed) AND public_key IS NOT NULL
+           UNION SELECT public_key FROM legacy_aliases WHERE lower(address) IN (SELECT address FROM listed)
+           UNION SELECT public_key FROM candidates
+             WHERE address LIKE '%.eth' AND lower(address) IN (SELECT address FROM listed) AND public_key IS NOT NULL
            UNION SELECT public_key FROM communities
              WHERE address IN (SELECT address FROM listed) OR name IN (SELECT address FROM listed)
                OR claimed_name IN (SELECT address FROM listed))
@@ -310,13 +336,23 @@ export function requeueCandidatesOf(addresses: string[], now: number): number {
     .run({ addresses: JSON.stringify(addresses), now }).changes;
 }
 
-/** Every candidate address that resolved to each public key. */
-export function aliasesByKey(): Map<string, string[]> {
-  const out = new Map<string, string[]>();
+export interface CommunityAliases {
+  resolved: string[];
+  historical: string[];
+}
+
+/** Keep names copied from old records separate from addresses resolved to a key. */
+export function aliasesByKey(): Map<string, CommunityAliases> {
+  const out = new Map<string, CommunityAliases>();
   const rows = getDb()
-    .prepare('SELECT address, public_key FROM candidates WHERE public_key IS NOT NULL ORDER BY address')
-    .all() as { address: string; public_key: string }[];
-  for (const { address, public_key } of rows) out.set(public_key, [...(out.get(public_key) ?? []), address]);
+    .prepare(`SELECT address, public_key, 1 AS verified FROM candidates WHERE public_key IS NOT NULL
+      UNION ALL SELECT address, public_key, 0 FROM legacy_aliases ORDER BY address`)
+    .all() as { address: string; public_key: string; verified: number }[];
+  for (const { address, public_key, verified } of rows) {
+    const aliases = out.get(public_key) ?? { resolved: [], historical: [] };
+    (verified ? aliases.resolved : aliases.historical).push(address);
+    out.set(public_key, aliases);
+  }
   return out;
 }
 
@@ -331,8 +367,8 @@ export function counts(): { candidates: number; communities: number; due: number
   const database = getDb();
   const n = (sql: string, ...params: unknown[]) => (database.prepare(sql).get(...params) as { n: number }).n;
   return {
-    candidates: n('SELECT COUNT(*) AS n FROM candidates'),
+    candidates: n('SELECT COUNT(*) AS n FROM active_candidates'),
     communities: n('SELECT COUNT(*) AS n FROM communities'),
-    due: n('SELECT COUNT(*) AS n FROM candidates WHERE next_check_at <= ?', Math.floor(Date.now() / 1000)),
+    due: n('SELECT COUNT(*) AS n FROM active_candidates WHERE next_check_at <= ?', Math.floor(Date.now() / 1000)),
   };
 }

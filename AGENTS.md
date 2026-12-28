@@ -1,10 +1,10 @@
 # bitsocial-discovery agent notes
 
-Node 22, TypeScript ESM, Fastify 5, better-sqlite3, pkc-js over PKC RPC, viem for ENS. Install with `npm ci --legacy-peer-deps` (same reason as bitsocial-indexer: pkc-js has a React Native peer that a Node-only client never uses). Relock with npm 10 (`npx npm@10.9.9 install --legacy-peer-deps`), which CI's Node 22 uses; an npm 11 lockfile can fail `npm ci` there.
+Node 22, TypeScript ESM, Fastify 5, better-sqlite3, pkc-js over PKC RPC, viem for the BSIP-13 .bso registry. Install with `npm ci --legacy-peer-deps` (same reason as bitsocial-indexer: pkc-js has a React Native peer that a Node-only client never uses). Relock with npm 10 (`npx npm@10.9.9 install --legacy-peer-deps`), which CI's Node 22 uses; an npm 11 lockfile can fail `npm ci` there.
 
 ## Checks
 
-Run `npm run typecheck`, `npm test` and `npm run build` before pushing. Tests use node:test through tsx against an in-memory SQLite database (`DB_PATH=:memory:` in the test script) and fake PKC/ENS/fetch seams (`setDepsForTest`, `EnsChain`, injected `fetch`); none touch the network.
+Run `npm run typecheck`, `npm test` and `npm run build` before pushing. Tests use node:test through tsx against an in-memory SQLite database (`DB_PATH=:memory:` in the test script) and fake PKC/registry/fetch seams (`setDepsForTest`, `BsoChain`, injected `fetch`); none touch the network.
 
 ## Rules that are easy to break
 

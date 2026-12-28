@@ -2,17 +2,23 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, test } from 'node:test';
 import { communityViews } from './api/view.js';
 import { config } from './config.js';
 import {
   addCandidate,
   deferCandidate,
+  dueBsoRetries,
   getCandidate,
   getDb,
+  getState,
+  markResolved,
   recordSubmission,
   resetDbForTest,
+  setState,
   sourcesByAddress,
+  trackBsoRecord,
 } from './db/index.js';
 import { backoffSeconds, refreshSources, setDepsForTest, SUBMISSION_GIVE_UP_FAILURES, tick } from './discover.js';
 import { parseOverrides, pollOverrides, setOverrides, startOverrides, stopOverrides } from './overrides.js';
@@ -66,6 +72,7 @@ afterEach(() => {
   setDepsForTest(null);
   setOverrides(new Map());
   mutableConfig.indexerUrls = [];
+  mutableConfig.seeds = [];
 });
 
 const seedCommunity = {
@@ -188,7 +195,7 @@ test('a blocked address is never fetched; a blocked key is stored but not harves
 
 test('a name the record claims but does not resolve to its key is not used as the address', async () => {
   fakePkc({ [KEY_B]: { address: 'spoof.bso', name: 'spoof.bso', nameResolved: false, publicKey: KEY_B } });
-  addCandidate(KEY_B, 'ens', '0xnode', nowSec());
+  addCandidate(KEY_B, 'bso', '0xnode', nowSec());
   await tick();
   const row = getDb().prepare('SELECT address, name FROM communities').get() as { address: string; name: string | null };
   assert.deepEqual({ ...row }, { address: KEY_B, name: null });
@@ -212,8 +219,8 @@ test('a name a key-loaded record claims becomes its address only once it is veri
   });
   addCandidate('memes.bso', 'seed', 'SEEDS', nowSec());
   addCandidate(KEY_B, 'submission', 'api', nowSec());
-  addCandidate(KEY_C, 'ens', '0xnode', nowSec());
-  addCandidate(KEY_D, 'ens', '0xnode', nowSec());
+  addCandidate(KEY_C, 'bso', '0xnode', nowSec());
+  addCandidate(KEY_D, 'bso', '0xnode', nowSec());
   await tick();
 
   // Another key claiming memes.bso is listed under its own key, without memes.bso's verdict.
@@ -250,7 +257,7 @@ test('a block or hide on a name a record claims applies before the name is verif
   });
   addCandidate('spam.bso', 'seed', 'list.json', nowSec());
   addCandidate(KEY_C, 'seed', 'list.json', nowSec());
-  addCandidate(KEY_D, 'ens', '0xnode', nowSec());
+  addCandidate(KEY_D, 'bso', '0xnode', nowSec());
   await tick();
   assert.deepEqual([...calls.communities].sort(), [KEY_C, KEY_D].sort());
 
@@ -295,13 +302,97 @@ test('a block on any address of a known community stops it being fetched under i
   assert.ok(getCandidate(KEY_D)!.next_check_at > nowSec() + 24 * 3600);
 });
 
+test('a new registry scan starts at deployment even with an old cursor and resumes independently', async () => {
+  const node = `0x${'ab'.repeat(32)}` as const;
+  const scans: [bigint, bigint][] = [];
+  let head = 26_527_640n;
+  setState('ens:cursor', '27000000');
+  setDepsForTest({
+    bso: () => ({
+      blockNumber: async () => head,
+      textChangedNodes: async (from, to) => {
+        scans.push([from, to]);
+        return [node];
+      },
+      bitsocialText: async () => KEY_A,
+    }),
+  });
+  await refreshSources();
+  assert.deepEqual(scans, [[26_527_619n, 26_527_628n]]);
+  assert.deepEqual(sourcesOf(KEY_A), [`bso:${node}`]);
+  head += 1n;
+  await refreshSources();
+  assert.deepEqual(scans[1], [26_527_629n, 26_527_629n]);
+  assert.equal(getState('bso:cursor'), '26527629');
+  assert.equal(getState('ens:cursor'), '27000000');
+});
+
+test('legacy names cannot enter the queue via seeds, saved candidates, claimed names or previous comments', async () => {
+  const calls = fakePkc(
+    { [KEY_A]: { ...seedCommunity, name: 'legacy.eth', nameResolved: true } },
+    { [CID_1]: { raw: { comment: {} }, communityAddress: 'from-comment.eth' } },
+  );
+  addCandidate('saved.eth', 'seed', 'SEEDS', 0);
+  mutableConfig.seeds = ['bad.eth', KEY_A];
+  await refreshSources();
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
+  assert.equal(getCandidate('bad.eth'), undefined);
+  assert.equal(getCandidate('from-comment.eth'), undefined);
+  const row = getDb().prepare('SELECT address, name FROM communities').get();
+  assert.deepEqual(row, { address: KEY_A, name: null });
+});
+
+test('an explicit seed and a resolved name keep Unicode .bso labels', async () => {
+  mutableConfig.seeds = ['café.bso'];
+  const calls = fakePkc({ 'café.bso': { name: 'café.bso', nameResolved: true, publicKey: KEY_A } });
+  await refreshSources();
+  await tick();
+  assert.deepEqual(calls.communities, ['café.bso']);
+  assert.deepEqual(getDb().prepare('SELECT address, name FROM communities').get(), { address: 'café.bso', name: 'café.bso' });
+});
+
+test('upgrading requeues resolved legacy candidates by key once and keeps operator blocks', async () => {
+  for (const [address, key] of [['old.eth', KEY_A], ['other.ETH', KEY_A], ['blocked.eth', KEY_B], ['known.eth', KEY_C]] as const) {
+    addCandidate(address, 'seed', 'SEEDS', 1);
+    markResolved(address, key, 2, 99);
+  }
+  addCandidate('unresolved.eth', 'seed', 'SEEDS', 1);
+  addCandidate(KEY_C, 'seed', 'SEEDS', 3);
+  deferCandidate(KEY_C, nowSec() + 3600);
+  const existing = getCandidate(KEY_C);
+  const schema = readFileSync(new URL('./db/schema.sql', import.meta.url), 'utf8');
+  getDb().exec(schema);
+  setOverrides(parseOverrides([{ address: 'blocked.eth', status: 'blocked' }]));
+  const calls = fakePkc({ [KEY_A]: { publicKey: KEY_A }, [KEY_B]: seedCommunity });
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
+  assert.equal(getCandidate(KEY_A)?.public_key, KEY_A);
+  assert.equal(getCandidate('blocked.eth')?.public_key, KEY_B);
+  assert.deepEqual(getCandidate(KEY_C), existing);
+  getDb().exec(schema);
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
+});
+
+test('a blocked historical alias still protects its key during a registry scan', async () => {
+  addCandidate('legacy.eth', 'seed', 'SEEDS', 1);
+  markResolved('legacy.eth', KEY_A, 1, 2);
+  setOverrides(parseOverrides([{ address: 'legacy.eth', status: 'blocked' }]));
+  const calls = fakePkc({ [KEY_A]: seedCommunity });
+  addCandidate(KEY_A, 'bso', '0xnode', nowSec());
+  await tick();
+  assert.deepEqual(calls.communities, []);
+  assert.equal(getCandidate('friend.bso'), undefined);
+});
+
 test('refreshSources reads indexer communities and credits comment pointers to their community', async () => {
   fakePkc({});
   mutableConfig.indexerUrls = ['https://idx.example'];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = String(input);
-    if (url.endsWith('/api/communities')) return new Response(JSON.stringify({ communities: [{ address: 'indexed.bso' }] }));
+    if (url.endsWith('/api/communities')) return new Response(JSON.stringify({ communities: [{ address: 'indexed.bso' }, { address: 'bad.eth' }] }));
     return new Response(
       JSON.stringify({
         posts: [
@@ -323,6 +414,7 @@ test('refreshSources reads indexer communities and credits comment pointers to t
   } finally {
     globalThis.fetch = realFetch;
   }
+  assert.equal(getCandidate('bad.eth'), undefined);
   assert.deepEqual(sourcesOf('indexed.bso'), ['indexer:https://idx.example']);
   assert.deepEqual(sourcesOf('elsewhere.bso'), ['mention:indexed.bso']);
   assert.deepEqual(sourcesOf('origin.bso'), ['crosspost:indexed.bso']);
@@ -437,7 +529,7 @@ test('lifting a block makes the community due again at once', async () => {
   const blocked = ['bad.bso', KEY_B];
   try {
     addCandidate('bad.bso', 'seed', 'SEEDS', nowSec());
-    addCandidate(KEY_B, 'ens', '0xnode', nowSec());
+    addCandidate(KEY_B, 'bso', '0xnode', nowSec());
     await tick();
     assert.deepEqual(blocked.map(fetchesOf), [1, 1]);
 
@@ -507,4 +599,103 @@ test('a block lifted while the service was down makes the community due when it 
     mutableConfig.overridesSource = '';
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('a legacy name saved without resolution cannot lend its approval after a refresh', async () => {
+  addCandidate(KEY_A, 'seed', 'SEEDS', 1);
+  getDb().prepare(`INSERT INTO communities (public_key, address, name, first_seen_at, last_resolved_at)
+    VALUES (?, 'Old.ETH', 'Old.ETH', 1, 2)`).run(KEY_A);
+  getDb().exec(readFileSync(new URL('./db/schema.sql', import.meta.url), 'utf8'));
+  setOverrides(parseOverrides([{ address: 'old.eth', status: 'approved', nsfw: false }]));
+  fakePkc({ [KEY_A]: { publicKey: KEY_A, features: { safeForWork: false } } });
+  await tick();
+  const view = communityViews(true)[0];
+  assert.ok(view);
+  assert.equal(view.review, 'unreviewed');
+  assert.equal(view.nsfw, true);
+});
+
+test('lifting a mixed-case historical alias block makes the key due and keeps the old name out of the queue', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'discovery-old-name-'));
+  const file = join(dir, 'overrides.json');
+  const calls = fakePkc({ [KEY_A]: { publicKey: KEY_A } });
+  try {
+    addCandidate(KEY_A, 'seed', 'SEEDS', 1);
+    getDb().prepare('INSERT INTO legacy_aliases VALUES (?, ?)').run(KEY_A, 'Old.ETH');
+    await writeFile(file, JSON.stringify([{ address: 'old.eth', status: 'blocked' }]));
+    await utimes(file, 750_000, 750_000);
+    await pollOverrides(file);
+    await tick();
+    assert.deepEqual(calls.communities, []);
+    assert.ok(getCandidate(KEY_A)!.next_check_at > nowSec());
+    await rm(file);
+    await pollOverrides(file);
+    await tick();
+    assert.deepEqual(calls.communities, [KEY_A]);
+    assert.equal(getCandidate('Old.ETH'), undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a verdict on a legacy community name survives a refresh by key', async () => {
+  addCandidate(KEY_A, 'seed', 'SEEDS', 1);
+  markResolved(KEY_A, KEY_A, 2, 3);
+  getDb().prepare(`INSERT INTO communities (public_key, address, name, first_seen_at, last_resolved_at)
+    VALUES (?, 'Old.ETH', 'Old.ETH', 1, 2)`).run(KEY_A);
+  getDb().exec(readFileSync(new URL('./db/schema.sql', import.meta.url), 'utf8'));
+  setOverrides(parseOverrides([{ address: 'old.eth', status: 'hidden' }]));
+  const calls = fakePkc({ [KEY_A]: { publicKey: KEY_A, name: 'old.eth' } });
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
+  assert.equal(communityViews(true)[0]?.review, 'hidden');
+  assert.deepEqual(communityViews(true)[0]?.aliases, [KEY_A]);
+  assert.deepEqual(communityViews(false), []);
+  setOverrides(parseOverrides([{ address: 'old.eth', status: 'blocked' }]));
+  makeDue(KEY_A);
+  await tick();
+  assert.deepEqual(calls.communities, [KEY_A]);
+});
+
+test('retry empty records after a parent renewal without another TextChanged event', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const root = `0x${'aa'.repeat(32)}` as const;
+  const child = `0x${'bb'.repeat(32)}` as const;
+  let renewed = false;
+  let reads = 0;
+  setDepsForTest({
+    bso: () => ({
+      blockNumber: async () => 26_527_640n,
+      textChangedNodes: async () => [root, child],
+      bitsocialText: async (node) => {
+        reads++;
+        return renewed ? (node === root ? KEY_A : KEY_B) : '';
+      },
+    }),
+  });
+  await refreshSources();
+  await refreshSources();
+  assert.equal(reads, 2);
+  assert.equal(getCandidate(KEY_A), undefined);
+  renewed = true;
+  now += 24 * 3600 * 1000;
+  await refreshSources();
+  assert.deepEqual(sourcesOf(KEY_A), [`bso:${root}`]);
+  assert.deepEqual(sourcesOf(KEY_B), [`bso:${child}`]);
+  now += 24 * 3600 * 1000;
+  await refreshSources();
+  assert.equal(reads, 4);
+});
+
+test('empty record retries are bounded and stop after a final read at the grace deadline', () => {
+  const day = 86_400;
+  const node = `0x${'ac'.repeat(32)}` as const;
+  trackBsoRecord(node, true, 0);
+  assert.deepEqual(dueBsoRetries(day - 1), []);
+  assert.deepEqual(dueBsoRetries(day), [node]);
+  trackBsoRecord(node, true, day);
+  assert.deepEqual(dueBsoRetries(90 * day), [node]);
+  trackBsoRecord(node, true, 90 * day);
+  assert.deepEqual(dueBsoRetries(91 * day), []);
 });
